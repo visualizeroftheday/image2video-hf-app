@@ -1,0 +1,16 @@
+# Install torch for your CUDA version manually first (see README).
+diffusers>=0.34.0
+transformers>=4.43.0
+accelerate>=0.31.0
+safetensors>=0.4.3
+huggingface_hub>=0.23.2
+einops>=0.7.0
+numpy>=1.26.4
+pillow>=10.3.0
+tqdm>=4.66.4
+imageio>=2.34.0
+imageio-ffmpeg>=0.4.9
+moviepy>=1.0.3
+streamlit>=1.36.0
+opencv-python-headless>=4.10.0.84
+python-dotenv>=1.0.1
