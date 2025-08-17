@@ -39,3 +39,4 @@ streamlit run app.py --server.address 0.0.0.0 --server.port 8501
 ```
 
 Outputs are saved to `outputs/`.
+# image2video-hf-app
