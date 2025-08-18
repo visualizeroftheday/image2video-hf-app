@@ -1,5 +1,4 @@
 # app.py
-# this is a new change
 from __future__ import annotations
 
 import base64
@@ -13,11 +12,11 @@ from typing import List
 import streamlit as st
 from PIL import Image
 
-# Pipelines
+# Pipelines (your repo modules)
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# Optional: prompt -> image (only if file exists)
+# Optional: Prompt -> Image helper (if file exists)
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
@@ -30,21 +29,17 @@ APP_ROOT = Path(__file__).resolve().parent  # anchor outputs to repo root
 # ---------------------------- Helpers ----------------------------
 
 def autoplay_video(path: str, *, loop: bool = True, muted: bool = True, controls: bool = True, width: str = "100%"):
-    """Embed an MP4 so it autoplays inline (uses base64 data URL)."""
+    """Embed an MP4 so it autoplays inline (base64 data URL). Best for short scene clips."""
     with open(path, "rb") as f:
         data = f.read()
     b64 = base64.b64encode(data).decode("utf-8")
     attrs = []
-    if loop:
-        attrs.append("loop")
-    if muted:
-        attrs.append("muted")
-    if controls:
-        attrs.append("controls")
+    if loop: attrs.append("loop")
+    if muted: attrs.append("muted")
+    if controls: attrs.append("controls")
     attrs += ["autoplay", "playsinline"]
-    attr_str = " ".join(attrs)
     html = f"""
-    <video {attr_str} style="width:{width};border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.08);">
+    <video {' '.join(attrs)} style="width:{width};border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.08);">
       <source src="data:video/mp4;base64,{b64}" type="video/mp4" />
       Your browser does not support the video tag.
     </video>
@@ -83,7 +78,7 @@ def mb(n: int) -> str:
 
 st.set_page_config(page_title="Image → Video (🤗 Diffusers SVD)", page_icon="🎬", layout="wide")
 st.title("🎬 Image → Video with Stable Video Diffusion")
-st.caption("Generate short clips from images and assemble long videos (30s+) via looping & concatenation.")
+st.caption("Generate short clips from images and assemble longer videos via looping & concatenation.")
 
 with st.sidebar:
     st.header("Settings")
@@ -109,14 +104,14 @@ with st.sidebar:
     out_basename = st.text_input("Output base filename", value="image2video")
     out_dir_in = st.text_input("Output directory (relative to repo)", value="outputs")
 
-    # Anchor output dir to repo root even if app launched elsewhere
+    # anchor output dir to repo root even if Streamlit is launched elsewhere
     out_dir = (
         str((APP_ROOT / (out_dir_in.strip() or "outputs")).resolve())
         if not os.path.isabs(out_dir_in)
         else out_dir_in
     )
-
     st.write(f"📁 Saving to: `{out_dir}`")
+
     generate_btn = st.button("🚀 Generate Video", type="primary")
 
 col1, col2 = st.columns([1.1, 1])
@@ -131,8 +126,8 @@ with col1:
 
 with col2:
     st.info(
-        "Tip: SVD generates short clips. This app hits your target duration by looping each scene "
-        "in a forward/backward ping-pong and concatenating them. Use multiple images for more variety."
+        "SVD generates short clips. This app reaches your target duration by ping-pong looping "
+        "each scene and concatenating the clips. Use multiple images for more variety."
     )
 
 # --------------------- Prompt → Image (optional) ---------------------
@@ -141,7 +136,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
     if not HAS_TXT2IMG:
         st.warning("`src/pipelines/txt2img.py` not found. Create it to enable prompt-to-image.")
     else:
-        st.write("Enter one prompt per line. Generated images are saved and can be used as scenes.")
+        st.write("Enter one prompt per line. Generated images are saved to `outputs/inputs/` and can be used as scenes.")
         prompts_text = st.text_area(
             "Prompts (one per line)",
             value="",
@@ -162,7 +157,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
                 inputs_dir = os.path.join(out_dir, "inputs")
                 os.makedirs(inputs_dir, exist_ok=True)
                 seed_val = None if p_seed == -1 else int(p_seed)
-                with st.spinner(f"Generating {len(lines)} image(s) from prompts..."):
+                with st.spinner(f"Generating {len(lines)} image(s) from prompts…"):
                     imgs = txt2img_generate(
                         prompts=lines,
                         negative_prompt=neg,
@@ -208,12 +203,13 @@ if generate_btn:
     for idx, upload in enumerate(sources, start=1):
         st.subheader(f"Scene {idx}")
 
-        # Save the source image so we can re-open it cleanly
+        # Save & show source image
         img_path = save_upload_to_disk(upload, folder=os.path.join(out_dir, "inputs"))
         st.image(img_path, caption=f"Source image — Scene {idx}", use_column_width=True)
 
+        # Generate clip
         try:
-            with st.spinner(f"Generating clip for Scene {idx} ..."):
+            with st.spinner(f"Generating clip for Scene {idx} …"):
                 frames = generate_frames(
                     image=Image.open(img_path),
                     num_frames=int(num_frames),
@@ -256,12 +252,12 @@ if generate_btn:
         scene_paths.append(scene_mp4)
         st.divider()
 
-    # Concatenate scenes and show the final video
+    # Concatenate scenes and show the final
     final_path = os.path.join(out_dir, f"{out_basename}_final.mp4")
     concat_videos(scene_paths, final_path)
     st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
 
-    # Autoplay final (can be large; switch to st.video if it gets too heavy)
+    # Autoplay final (fine for short videos; if huge, swap to st.video)
     autoplay_video(final_path, loop=True, muted=True, controls=True)
     with open(final_path, "rb") as f:
         st.download_button(
@@ -272,32 +268,68 @@ if generate_btn:
             key="dl_final",
         )
 
+# ----------------------- Library / Player Tabs -----------------------
+
 st.markdown("---")
+tab_lib, tab_player = st.tabs(["📚 Library", "🎞 Player"])
 
-# ----------------------- Video Library (browse saved) -----------------------
+# ---- Library (browse & download list) ----
+with tab_lib:
+    st.caption("Latest videos in your output folder. Click refresh after rendering.")
+    colA, colB = st.columns([1, 3])
+    with colA:
+        if st.button("🔁 Refresh", key="lib_refresh"):
+            st.rerun()
+    with colB:
+        st.write(f"Folder: `{out_dir}`")
 
-st.markdown("## 📚 Video Library")
-st.caption("Latest videos in your output folder. Click refresh right after rendering.")
-lib_col1, lib_col2 = st.columns([1, 3])
-with lib_col1:
-    if st.button("🔁 Refresh library"):
+    mp4s = sorted(glob.glob(os.path.join(out_dir, "*.mp4")), key=os.path.getmtime, reverse=True)
+    if not mp4s:
+        st.info("No MP4s yet. Generate a video and it will appear here.")
+    else:
+        for p in mp4s[:50]:
+            name = os.path.basename(p)
+            size = mb(os.path.getsize(p))
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
+            st.write(f"**{name}** · {size} · {when}")
+            st.video(p)  # regular player (avoids huge base64 blocks for many files)
+            with open(p, "rb") as f:
+                st.download_button("⬇️ Download", f, file_name=name, mime="video/mp4", key=f"lib_{name}")
+            st.divider()
+
+# ---- Player (dropdown + autoplay) ----
+with tab_player:
+    st.caption("Pick any saved MP4 and play it here.")
+    if st.button("🔁 Refresh list", key="player_refresh"):
         st.rerun()
-with lib_col2:
-    st.write(f"Folder: `{out_dir}`")
 
-mp4s = sorted(glob.glob(os.path.join(out_dir, "*.mp4")), key=os.path.getmtime, reverse=True)
-if not mp4s:
-    st.info("No MP4s yet. Generate a video and it will appear here.")
-else:
-    for p in mp4s[:50]:
-        name = os.path.basename(p)
-        size = mb(os.path.getsize(p))
-        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
-        st.write(f"**{name}** · {size} · {when}")
-        # Use the regular player here to avoid embedding huge base64 blocks for many files
-        st.video(p)
-        with open(p, "rb") as f:
-            st.download_button("⬇️ Download", f, file_name=name, mime="video/mp4", key=f"lib_{name}")
-        st.divider()
+    mp4s = sorted(glob.glob(os.path.join(out_dir, "*.mp4")), key=os.path.getmtime, reverse=True)
+    if not mp4s:
+        st.info("No MP4s found.")
+    else:
+        options = [
+            {
+                "name": os.path.basename(p),
+                "path": p,
+                "size": os.path.getsize(p),
+                "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p))),
+            }
+            for p in mp4s
+        ]
+        choice = st.selectbox(
+            "Select a video",
+            options,
+            format_func=lambda o: f'{o["name"]} — {o["when"]} ({o["size"]/(1024*1024):.1f} MB)',
+            index=0,
+            key="player_select",
+        )
+        # Autoplay selected video; fall back to st.video if anything odd
+        try:
+            autoplay_video(choice["path"], loop=True, muted=True, controls=True)
+        except Exception:
+            st.video(choice["path"])
+        with open(choice["path"], "rb") as f:
+            st.download_button("⬇️ Download", f, file_name=choice["name"], mime="video/mp4", key="player_dl")
+        st.caption(f'Path: `{choice["path"]}`')
 
-st.caption("Built with 🤗 Diffusers Stable Video Diffusion. For longer, more varied videos, use multiple images or prompts.")
+st.caption("Built with 🤗 Diffusers Stable Video Diffusion. For longer, more varied results, use multiple images or prompt-generated scenes.")
