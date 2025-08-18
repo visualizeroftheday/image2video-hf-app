@@ -12,13 +12,13 @@ from typing import List
 import streamlit as st
 from PIL import Image
 
-# Pipelines from this repo
+# --- Pipelines from this repo ---
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# Dual progress (UI + terminal). If helper missing, fall back to a simple spinner.
+# --- Dual progress (UI + terminal). If helper missing, fall back to a spinner. ---
 try:
-    from src.utils.progress import step  # rich + st.status under the hood
+    from src.utils.progress import step  # uses rich + st.status under the hood
 except Exception:
     from contextlib import contextmanager
     @contextmanager
@@ -26,19 +26,20 @@ except Exception:
         with st.spinner(label):
             yield
 
-# Optional: Prompt -> Image helper (txt2img)
+# --- Optional: Prompt -> Image helper (txt2img) ---
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
 except Exception:
     HAS_TXT2IMG = False
 
-# Unmoderated AI Director (any HF model)
+# --- Optional: Unmoderated AI Director (any HF model) ---
 try:
     from src.director.model import build_director, draft_storyboard
     HAS_DIRECTOR = True
 except Exception:
     HAS_DIRECTOR = False
+
 
 @st.cache_resource
 def get_director(model_id: str, cache_dir: str | None):
@@ -131,6 +132,14 @@ with st.sidebar:
     out_basename = st.text_input("Output base filename", value="image2video")
     out_dir_in = st.text_input("Output directory (relative to repo)", value="outputs")
 
+    # Adult mode (18+)
+    adult_mode = st.checkbox(
+        "🔞 Adult mode (18+)",
+        value=False,
+        help="Disables the Diffusers safety checker for text→image. You must comply with laws/platform rules and never involve minors.",
+    )
+    confirm_18 = st.checkbox("I confirm I am 18+ and content will not depict minors.", value=False)
+
     # Anchor output dir to repo root even if Streamlit is launched elsewhere
     out_dir = (
         str((APP_ROOT / (out_dir_in.strip() or "outputs")).resolve())
@@ -212,6 +221,13 @@ with st.expander("🎬 AI Director — Prompt → Images (unmoderated)", expande
             st.session_state["prompts_text"] = "\n".join(lines)
             st.success("Storyboard drafted. You can edit it before generating images.")
 
+    st.markdown("### Prompt → Images")
+    txt2img_model = st.text_input(
+        "txt2img model id",
+        value=os.environ.get("TXT2IMG_MODEL_ID", "runwayml/stable-diffusion-v1-5"),
+        help="Use an unfiltered model for Adult mode if your license allows it.",
+    )
+
     prompts_text = st.text_area(
         "Scene prompts (one per line)",
         value=st.session_state.get("prompts_text", ""),
@@ -232,6 +248,8 @@ with st.expander("🎬 AI Director — Prompt → Images (unmoderated)", expande
             lines = [ln.strip() for ln in prompts_text.splitlines() if ln.strip()]
             if not lines:
                 st.warning("Please enter at least one scene prompt line.")
+            elif adult_mode and not confirm_18:
+                st.warning("Adult mode requires confirmation that you are 18+ and content will not depict minors.")
             else:
                 inputs_dir = os.path.join(out_dir, "inputs")
                 os.makedirs(inputs_dir, exist_ok=True)
@@ -246,6 +264,8 @@ with st.expander("🎬 AI Director — Prompt → Images (unmoderated)", expande
                         guidance_scale=float(p_guidance),
                         seed=seed_val,
                         cache_dir=cache_dir or None,
+                        model_id=txt2img_model,
+                        allow_nsfw=bool(adult_mode),
                     )
                 for i, (pmt, im) in enumerate(zip(lines, imgs), start=1):
                     safe = pmt[:60].replace("/", "_").replace("\\", "_").replace(" ", "_")
@@ -306,12 +326,12 @@ if generate_btn:
         with step(f"Extending Scene {idx} to ~{per_scene_seconds:.1f}s (ping-pong ×{loops})"):
             long_frames = pingpong_frames(frames, loops=loops)
 
-        # Encode MP4 (high quality settings are in assembly.py)
+        # Encode MP4 (quality tuned in assembly.py)
         scene_mp4 = os.path.join(out_dir, f"{out_basename}_scene{idx:02d}.mp4")
         with step(f"Encoding Scene {idx} to MP4 …"):
             frames_to_mp4(long_frames, scene_mp4, fps=fps)
 
-        # Autoplay the rendered clip right under the source image
+        # Autoplay the rendered clip right under its source image
         autoplay_video(scene_mp4, loop=True, muted=True, controls=True)
         with open(scene_mp4, "rb") as f:
             st.download_button(
@@ -325,13 +345,13 @@ if generate_btn:
         scene_paths.append(scene_mp4)
         st.divider()
 
-    # Concatenate scenes and show final (concat quality set in assembly.py)
+    # Concatenate scenes and show final
     final_path = os.path.join(out_dir, f"{out_basename}_final.mp4")
     with step("Concatenating scenes into final video …"):
         concat_videos(scene_paths, final_path)
 
     st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
-    # Autoplay final (for long videos, consider st.video to avoid huge HTML)
+    # Autoplay final (for very long videos, consider st.video to avoid large HTML)
     autoplay_video(final_path, loop=True, muted=True, controls=True)
     with open(final_path, "rb") as f:
         st.download_button("⬇️ Download Final MP4", f, file_name=os.path.basename(final_path),
