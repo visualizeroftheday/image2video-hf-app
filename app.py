@@ -1,29 +1,85 @@
 # app.py
 from __future__ import annotations
 
+import base64
 import glob
 import math
 import os
 import time
+from pathlib import Path
 from typing import List
 
 import streamlit as st
 from PIL import Image
 
-# SVD image->video
+# Pipelines
 from src.pipelines.svd_i2v import generate_frames
-# Video helpers (no MoviePy)
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# Optional: prompt -> image (graceful fallback if file not present)
+# Optional: prompt -> image (only if file exists)
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
 except Exception:
     HAS_TXT2IMG = False
 
+APP_ROOT = Path(__file__).resolve().parent  # anchor outputs to repo root
 
-# ------------------------------- UI SETUP ------------------------------------
+
+# ---------------------------- Helpers ----------------------------
+
+def autoplay_video(path: str, *, loop: bool = True, muted: bool = True, controls: bool = True, width: str = "100%"):
+    """Embed an MP4 so it autoplays inline (uses base64 data URL)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    b64 = base64.b64encode(data).decode("utf-8")
+    attrs = []
+    if loop:
+        attrs.append("loop")
+    if muted:
+        attrs.append("muted")
+    if controls:
+        attrs.append("controls")
+    attrs += ["autoplay", "playsinline"]
+    attr_str = " ".join(attrs)
+    html = f"""
+    <video {attr_str} style="width:{width};border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.08);">
+      <source src="data:video/mp4;base64,{b64}" type="video/mp4" />
+      Your browser does not support the video tag.
+    </video>
+    """
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def save_upload_to_disk(upload, folder: str) -> str:
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, upload.name)
+    with open(path, "wb") as f:
+        f.write(upload.read())
+    return path
+
+
+def estimate_loops(target_seconds: float, frames_per_clip: int, fps: int) -> int:
+    # One ping-pong yields (2*frames - 2)/fps seconds
+    base = (frames_per_clip * 2 - 2) / max(fps, 1)
+    return max(1, math.ceil(target_seconds / max(base, 0.1)))
+
+
+def disk_prompt_images(folder: str) -> List[str]:
+    inputs_dir = os.path.join(folder, "inputs")
+    return sorted(
+        glob.glob(os.path.join(inputs_dir, "*.png"))
+        + glob.glob(os.path.join(inputs_dir, "*.jpg"))
+        + glob.glob(os.path.join(inputs_dir, "*.jpeg"))
+    )
+
+
+def mb(n: int) -> str:
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+# ---------------------------- Page/UI ----------------------------
+
 st.set_page_config(page_title="Image → Video (🤗 Diffusers SVD)", page_icon="🎬", layout="wide")
 st.title("🎬 Image → Video with Stable Video Diffusion")
 st.caption("Generate short clips from images and assemble long videos (30s+) via looping & concatenation.")
@@ -50,7 +106,16 @@ with st.sidebar:
     st.divider()
     total_duration = st.number_input("Target total duration (seconds)", min_value=2, max_value=600, value=30, step=1)
     out_basename = st.text_input("Output base filename", value="image2video")
-    out_dir = st.text_input("Output directory", value="outputs")
+    out_dir_in = st.text_input("Output directory (relative to repo)", value="outputs")
+
+    # Anchor output dir to repo root even if app launched elsewhere
+    out_dir = (
+        str((APP_ROOT / (out_dir_in.strip() or "outputs")).resolve())
+        if not os.path.isabs(out_dir_in)
+        else out_dir_in
+    )
+
+    st.write(f"📁 Saving to: `{out_dir}`")
     generate_btn = st.button("🚀 Generate Video", type="primary")
 
 col1, col2 = st.columns([1.1, 1])
@@ -65,18 +130,23 @@ with col1:
 
 with col2:
     st.info(
-        "Tip: SVD generates short clips. This app reaches your target duration by looping each scene "
+        "Tip: SVD generates short clips. This app hits your target duration by looping each scene "
         "in a forward/backward ping-pong and concatenating them. Use multiple images for more variety."
     )
 
-# ------------------------ PROMPT -> IMAGE (optional) -------------------------
+# --------------------- Prompt → Image (optional) ---------------------
+
 with st.expander("📝 Prompt → Images (optional)", expanded=False):
     if not HAS_TXT2IMG:
         st.warning("`src/pipelines/txt2img.py` not found. Create it to enable prompt-to-image.")
     else:
-        st.write("Enter one prompt per line. The generated images will be saved and can be used as scenes.")
-        prompts_text = st.text_area("Prompts (one per line)", value="", height=120,
-                                    placeholder="A cinematic mountain sunrise\nA neon-lit cyberpunk alley\n...")
+        st.write("Enter one prompt per line. Generated images are saved and can be used as scenes.")
+        prompts_text = st.text_area(
+            "Prompts (one per line)",
+            value="",
+            height=120,
+            placeholder="A cinematic mountain sunrise\nA neon-lit cyberpunk alley\n...",
+        )
         neg = st.text_input("Negative prompt (optional)", value="")
         p_steps = st.slider("Text→Image steps", 5, 50, 30, 1)
         p_guidance = st.slider("Guidance scale", 1.0, 12.0, 7.5, 0.5)
@@ -88,8 +158,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
             if not lines:
                 st.warning("Please enter at least one prompt line.")
             else:
-                work_dir = out_dir
-                inputs_dir = os.path.join(work_dir, "inputs")
+                inputs_dir = os.path.join(out_dir, "inputs")
                 os.makedirs(inputs_dir, exist_ok=True)
                 seed_val = None if p_seed == -1 else int(p_seed)
                 with st.spinner(f"Generating {len(lines)} image(s) from prompts..."):
@@ -110,37 +179,20 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
                     st.image(out_path, caption=f"Saved: {os.path.basename(out_path)}", use_column_width=True)
                 st.success(f"Saved {len(imgs)} image(s) to {inputs_dir}")
 
-# ----------------------------- HELPERS ---------------------------------------
-def save_upload_to_disk(upload, folder: str) -> str:
-    os.makedirs(folder, exist_ok=True)
-    path = os.path.join(folder, upload.name)
-    with open(path, "wb") as f:
-        f.write(upload.read())
-    return path
+# ----------------------------- Run ----------------------------------
 
-def estimate_loops(target_seconds: float, frames_per_clip: int, fps: int) -> int:
-    # One ping-pong loop yields (2*frames - 2)/fps seconds
-    base = (frames_per_clip * 2 - 2) / max(fps, 1)
-    return max(1, math.ceil(target_seconds / max(base, 0.1)))
-
-def _disk_prompt_images(folder: str) -> List[str]:
-    inputs_dir = os.path.join(folder, "inputs")
-    return sorted(
-        glob.glob(os.path.join(inputs_dir, "*.png"))
-        + glob.glob(os.path.join(inputs_dir, "*.jpg"))
-        + glob.glob(os.path.join(inputs_dir, "*.jpeg"))
-    )
-
-# -------------------------------- RUN ----------------------------------------
 if generate_btn:
-    # Source images: uploads or prompt-generated files
+    # Source images: uploads first; otherwise use prompt-generated files from disk.
     sources = uploaded_images
     if not sources:
-        disk_imgs = _disk_prompt_images(out_dir)
+        disk_imgs = disk_prompt_images(out_dir)
         if disk_imgs:
             class _DiskFile:
-                def __init__(self, path): self.path = path; self.name = os.path.basename(path)
-                def read(self): return open(self.path, "rb").read()
+                def __init__(self, path):
+                    self.path = path
+                    self.name = os.path.basename(path)
+                def read(self):
+                    return open(self.path, "rb").read()
             sources = [_DiskFile(p) for p in disk_imgs]
 
     if not sources:
@@ -149,13 +201,14 @@ if generate_btn:
 
     t0 = time.time()
     scene_paths: List[str] = []
-    work_dir = out_dir
-    os.makedirs(work_dir, exist_ok=True)
+    os.makedirs(out_dir, exist_ok=True)
     per_scene_seconds = max(1.0, total_duration / len(sources))
 
     for idx, upload in enumerate(sources, start=1):
         st.subheader(f"Scene {idx}")
-        img_path = save_upload_to_disk(upload, folder=os.path.join(work_dir, "inputs"))
+
+        # Save the source image so we can re-open it cleanly
+        img_path = save_upload_to_disk(upload, folder=os.path.join(out_dir, "inputs"))
         st.image(img_path, caption=f"Source image — Scene {idx}", use_column_width=True)
 
         try:
@@ -178,12 +231,18 @@ if generate_btn:
             st.stop()
 
         st.success(f"Generated {len(frames)} frames")
+
+        # Extend clip via ping-pong to reach per-scene duration
         loops = estimate_loops(per_scene_seconds, len(frames), fps)
         long_frames = pingpong_frames(frames, loops=loops)
 
-        scene_mp4 = os.path.join(work_dir, f"{out_basename}_scene{idx:02d}.mp4")
+        scene_mp4 = os.path.join(out_dir, f"{out_basename}_scene{idx:02d}.mp4")
         frames_to_mp4(long_frames, scene_mp4, fps=fps)
-        st.video(scene_mp4)
+
+        # Autoplay the rendered clip directly under its source image
+        autoplay_video(scene_mp4, loop=True, muted=True, controls=True)
+
+        # Download button
         with open(scene_mp4, "rb") as f:
             st.download_button(
                 f"⬇️ Download Scene {idx} MP4",
@@ -192,12 +251,17 @@ if generate_btn:
                 mime="video/mp4",
                 key=f"dl_scene_{idx}",
             )
-        scene_paths.append(scene_mp4)
 
-    final_path = os.path.join(work_dir, f"{out_basename}_final.mp4")
+        scene_paths.append(scene_mp4)
+        st.divider()
+
+    # Concatenate scenes and show the final video
+    final_path = os.path.join(out_dir, f"{out_basename}_final.mp4")
     concat_videos(scene_paths, final_path)
-    st.success(f"Done in {time.time()-t0:.1f}s — saved to {final_path}")
-    st.video(final_path)
+    st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
+
+    # Autoplay final (can be large; switch to st.video if it gets too heavy)
+    autoplay_video(final_path, loop=True, muted=True, controls=True)
     with open(final_path, "rb") as f:
         st.download_button(
             "⬇️ Download Final MP4",
@@ -209,7 +273,8 @@ if generate_btn:
 
 st.markdown("---")
 
-# ----------------------------- VIDEO LIBRARY ---------------------------------
+# ----------------------- Video Library (browse saved) -----------------------
+
 st.markdown("## 📚 Video Library")
 st.caption("Latest videos in your output folder. Click refresh right after rendering.")
 lib_col1, lib_col2 = st.columns([1, 3])
@@ -219,20 +284,19 @@ with lib_col1:
 with lib_col2:
     st.write(f"Folder: `{out_dir}`")
 
-def _mb(n): return f"{n / (1024*1024):.1f} MB"
-
 mp4s = sorted(glob.glob(os.path.join(out_dir, "*.mp4")), key=os.path.getmtime, reverse=True)
 if not mp4s:
     st.info("No MP4s yet. Generate a video and it will appear here.")
 else:
     for p in mp4s[:50]:
         name = os.path.basename(p)
-        size = _mb(os.path.getsize(p))
+        size = mb(os.path.getsize(p))
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
         st.write(f"**{name}** · {size} · {when}")
+        # Use the regular player here to avoid embedding huge base64 blocks for many files
         st.video(p)
         with open(p, "rb") as f:
             st.download_button("⬇️ Download", f, file_name=name, mime="video/mp4", key=f"lib_{name}")
         st.divider()
 
-st.caption("Built with 🤗 Diffusers Stable Video Diffusion. Use multiple images/prompts for variety and longer videos.")
+st.caption("Built with 🤗 Diffusers Stable Video Diffusion. For longer, more varied videos, use multiple images or prompts.")
