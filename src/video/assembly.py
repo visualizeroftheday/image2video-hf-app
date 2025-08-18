@@ -1,10 +1,10 @@
 # src/video/assembly.py
 from __future__ import annotations
 
-from typing import List, Sequence
 import os
-import tempfile
 import subprocess
+import tempfile
+from typing import List, Sequence
 
 from PIL import Image
 import imageio.v3 as iio
@@ -13,27 +13,17 @@ import imageio_ffmpeg as iiff
 
 def pingpong_frames(frames: Sequence[Image.Image], loops: int = 1) -> List[Image.Image]:
     """
-    Repeat frames in a forward-backward (ping-pong) pattern for smoother looping.
-
-    Parameters
-    ----------
-    frames : sequence of PIL.Image
-    loops  : number of ping–pong repetitions
-
-    Returns
-    -------
-    list[PIL.Image.Image]
+    Repeat frames forward then backward (excluding endpoints) for smooth looping.
     """
     if loops <= 1:
         return list(frames)
 
     fwd = list(frames)
-    # reverse excluding endpoints to avoid a hard stutter at the turn-around
-    bwd = list(frames[-2:0:-1])
+    bwd = list(frames[-2:0:-1]) if len(frames) > 2 else list(reversed(frames))
     unit = fwd + bwd
 
     out: List[Image.Image] = []
-    for _ in range(loops):
+    for _ in range(int(loops)):
         out.extend(unit)
     return out
 
@@ -45,21 +35,14 @@ def frames_to_mp4(
     quality: int = 8,
 ) -> str:
     """
-    Encode a list of PIL frames to H.264 MP4 using imageio-ffmpeg.
-
-    Notes
-    -----
-    - Uses libx264 and yuv420p for broad compatibility.
-    - All scenes produced by this function will share codec/fps/pix_fmt,
-      allowing concat without re-encoding.
-
-    Returns
-    -------
-    str : path to the written mp4
+    Encode PIL frames to an MP4 (H.264, yuv420p) using imageio-ffmpeg.
     """
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    # Convert frames to numpy arrays lazily to save memory
+    if not frames:
+        raise ValueError("frames_to_mp4: no frames provided")
+
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     arrs = [iio.asarray(f.convert("RGB")) for f in frames]
+
     iio.imwrite(
         out_path,
         arrs,
@@ -72,30 +55,26 @@ def frames_to_mp4(
 
 
 def _ff_esc(path: str) -> str:
-    # escape single quotes for ffmpeg concat list file
+    """Escape single quotes for ffmpeg concat list files."""
     return path.replace("'", r"'\''")
 
 
 def concat_videos(video_paths: Sequence[str], out_path: str) -> str:
     """
-    Concatenate MP4 segments into a single MP4 using ffmpeg's concat demuxer.
-
-    Assumes inputs share codec, resolution, fps (true if they all came from frames_to_mp4).
-    Falls back to a safe re-encode if stream-copy fails.
-
-    Parameters
-    ----------
-    video_paths : list of mp4 paths (ordered)
-    out_path    : destination mp4 path
-
-    Returns
-    -------
-    str : path to concatenated mp4
+    Concatenate MP4 segments using ffmpeg's concat demuxer.
+    Assumes inputs share resolution/fps/codec (true if made by frames_to_mp4).
+    Falls back to re-encode if stream-copy fails.
     """
     if not video_paths:
         raise ValueError("concat_videos: no input videos provided")
 
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+
+    # Fast path for a single input: just copy
+    if len(video_paths) == 1:
+        import shutil
+        shutil.copyfile(video_paths[0], out_path)
+        return out_path
 
     # Build concat list file
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as f:
@@ -105,7 +84,7 @@ def concat_videos(video_paths: Sequence[str], out_path: str) -> str:
 
     ffmpeg = iiff.get_ffmpeg_exe()
 
-    # First try steam-copy (fast, no re-encode)
+    # Try stream-copy (no re-encode)
     cmd_copy = [
         ffmpeg, "-y",
         "-f", "concat", "-safe", "0", "-i", list_file,
@@ -116,19 +95,18 @@ def concat_videos(video_paths: Sequence[str], out_path: str) -> str:
         subprocess.run(cmd_copy, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except subprocess.CalledProcessError:
         # Fallback: re-encode to a single H.264 stream
-        cmd_reencode = [
+        cmd_re = [
             ffmpeg, "-y",
             "-f", "concat", "-safe", "0", "-i", list_file,
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-an",  # no audio
+            "-an",
             out_path,
         ]
-        subprocess.run(cmd_reencode, check=True)
-
-    # Clean up
-    try:
-        os.remove(list_file)
-    except OSError:
-        pass
+        subprocess.run(cmd_re, check=True)
+    finally:
+        try:
+            os.remove(list_file)
+        except OSError:
+            pass
 
     return out_path
