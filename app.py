@@ -94,19 +94,5 @@ if generate_btn:
         loops = estimate_loops(per_scene_seconds, len(frames), fps)
         long_frames = pingpong_frames(frames, loops=loops)
 
-        scene_mp4 = os.path.join(work_dir, f"{out_basename}_scene{idx:02d}.mp4}")
+        scene_mp4 = os.path.join(work_dir, f"{out_basename}_scene{idx:02d}.mp4")
         # Fix potential typo in path brace
-        if scene_mp4.endswith('}'):
-            scene_mp4 = scene_mp4[:-1]
-        frames_to_mp4(long_frames, scene_mp4, fps=fps)
-        st.video(scene_mp4)
-        scene_paths.append(scene_mp4)
-
-    final_path = os.path.join(work_dir, f"{out_basename}_final.mp4")
-    concat_videos(scene_paths, final_path)
-    st.success(f"Done in {time.time()-t0:.1f}s — saved to {final_path}")
-    st.video(final_path)
-    st.write(f"Saved: `{final_path}`")
-
-st.markdown("---")
-st.caption("Built with 🤗 Diffusers Stable Video Diffusion. Add more images as scenes for variety and longer videos.")
