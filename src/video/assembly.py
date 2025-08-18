@@ -10,31 +10,40 @@ from typing import List, Sequence
 
 import numpy as np
 from PIL import Image
-from imageio import v3 as iio
+from imageio import v3 as iio          # imageio v3 API (pyav / modern backends)
+import imageio as iio_v2               # imageio v2 API (legacy/ffmpeg)
 
-# Try to locate ffmpeg (prefer imageio-ffmpeg, else system ffmpeg)
+# Prefer imageio-ffmpeg's bundled ffmpeg; fall back to system ffmpeg.
 try:
     import imageio_ffmpeg  # type: ignore
-
     FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
 except Exception:  # pragma: no cover
     FFMPEG_EXE = shutil.which("ffmpeg")
 
 
+# --------------------------- helpers ---------------------------
+
 def _to_rgb_array(img: Image.Image) -> np.ndarray:
-    """PIL.Image -> contiguous uint8 RGB numpy array (H, W, 3)."""
+    """PIL.Image -> contiguous uint8 RGB array (H, W, 3)."""
     return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
+
+def _ensure_even_hw(arr: np.ndarray) -> np.ndarray:
+    """Crop 1px if needed so H & W are even (required by yuv420p)."""
+    h, w = arr.shape[:2]
+    if (h % 2) or (w % 2):
+        arr = arr[: h - (h % 2), : w - (w % 2)]
+    return arr
 
 
 def pingpong_frames(frames: Sequence[Image.Image], loops: int = 1) -> List[Image.Image]:
     """
-    Repeat frames in a forward-backward "ping-pong" pattern.
+    Repeat frames in a forward/backward ping-pong pattern.
     Each loop appends: frames + reversed(frames[1:-1]).
     """
     if not frames:
         return []
     forward = list(frames)
-    # exclude first and last to avoid duplicates at the turn-around
     backward = list(frames[-2:0:-1]) if len(frames) > 1 else []
     out: List[Image.Image] = []
     for _ in range(max(1, int(loops))):
@@ -42,6 +51,8 @@ def pingpong_frames(frames: Sequence[Image.Image], loops: int = 1) -> List[Image
         out.extend(backward)
     return out
 
+
+# --------------------------- writing ---------------------------
 
 def frames_to_mp4(
     frames: Sequence[Image.Image],
@@ -51,46 +62,46 @@ def frames_to_mp4(
     pixelformat: str = "yuv420p",
 ) -> str:
     """
-    Stream frames to an MP4 file using imageio.v3 (pyav/ffmpeg backend).
-    - frames: sequence of PIL Images
-    - out_path: output .mp4
+    Stream frames to an MP4. Tries imageio v3 (pyav) first; if the returned
+    handle is legacy (no init_video_stream) or fails, falls back to imageio v2.
     """
     if not frames:
         raise ValueError("frames_to_mp4: no frames provided")
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
 
-    # Prefer the pyav plugin; fall back to auto selection if unavailable.
-    tried_pyav = False
+    # ---- Try imageio v3 (pyav / modern writer) ----
     try:
-        with iio.imopen(out_path, "w", plugin="pyav") as w:
-            tried_pyav = True
+        with iio.imopen(out_path, "w", plugin="pyav") as w:  # may raise AttributeError on legacy
             w.init_video_stream(fps=int(fps), codec=codec, pixelformat=pixelformat)
             for f in frames:
-                w.write_frame(_to_rgb_array(f))
+                w.write_frame(_ensure_even_hw(_to_rgb_array(f)))
+        return out_path
+    except AttributeError:
+        # Legacy plugin (no init_video_stream) – fall back to v2 below.
+        pass
     except Exception:
-        # Retry with auto plugin (imageio-ffmpeg)
-        with iio.imopen(out_path, "w") as w:
-            if tried_pyav:
-                # If pyav failed, still pass fps; plugin will choose codec/pixfmt
-                w.init_video_stream(fps=int(fps))
-            else:
-                w.init_video_stream(fps=int(fps), codec=codec, pixelformat=pixelformat)
-            for f in frames:
-                w.write_frame(_to_rgb_array(f))
+        # Any other error – fall back to v2 as well.
+        pass
+
+    # ---- Fallback: imageio v2 (ffmpeg writer) ----
+    ffmpeg_params = ["-pix_fmt", pixelformat]
+    with iio_v2.get_writer(out_path, fps=int(fps), codec=codec, ffmpeg_params=ffmpeg_params) as w:
+        for f in frames:
+            w.append_data(_ensure_even_hw(_to_rgb_array(f)))
 
     return out_path
 
 
+# --------------------------- concatenation ---------------------------
+
 def _write_concat_file(paths: Sequence[str]) -> str:
     """
-    Create a temporary concat list file for ffmpeg with -safe 0,
-    escaping single quotes so absolute paths work.
+    Create a temporary ffmpeg concat list file, escaping single quotes so
+    absolute paths with spaces/specials are safe.
     """
     tmp = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
     for p in paths:
-        # ffmpeg concat demuxer expects: file 'path'
-        # escape single quotes: ' -> '\''
         esc = p.replace("'", r"'\''")
         tmp.write(f"file '{esc}'\n")
     tmp.flush()
@@ -100,10 +111,8 @@ def _write_concat_file(paths: Sequence[str]) -> str:
 
 def concat_videos(inputs: Sequence[str], out_path: str, fps: int | None = None) -> str:
     """
-    Concatenate MP4 clips using ffmpeg concat demuxer.
-    Re-encodes to ensure compatible parameters across inputs.
-
-    Requires imageio-ffmpeg or a system ffmpeg in PATH.
+    Concatenate MP4 clips with ffmpeg concat demuxer (re-encodes to ensure
+    compatible parameters). Requires imageio-ffmpeg or system ffmpeg.
     """
     inputs = [p for p in inputs if p and os.path.isfile(p)]
     if not inputs:
@@ -121,32 +130,20 @@ def concat_videos(inputs: Sequence[str], out_path: str, fps: int | None = None) 
     cmd = [
         FFMPEG_EXE,
         "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        list_file,
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-preset",
-        "veryfast",
-        "-movflags",
-        "+faststart",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", list_file,
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-preset", "veryfast",
+        "-movflags", "+faststart",
     ]
     if fps is not None:
         cmd += ["-r", str(int(fps))]
     cmd.append(out_path)
 
     try:
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"ffmpeg concat failed (code {proc.returncode}).\n"
