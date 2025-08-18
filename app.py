@@ -12,38 +12,55 @@ from typing import List
 import streamlit as st
 from PIL import Image
 
-# Pipelines from this repo
+# --- Repo pipelines ---
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# Dual progress (UI + terminal). If missing, fall back to a no-op context.
+# --- Dual progress (UI + terminal). If helper missing, fall back to spinner. ---
 try:
-    from src.utils.progress import step  # uses rich + st.status under the hood
+    from src.utils.progress import step  # uses rich + st.status
 except Exception:
     from contextlib import contextmanager
     @contextmanager
     def step(label: str, ui: bool = True, terminal: bool = True, expanded: bool = True):
-        st.status(label, expanded=expanded).__enter__()
-        try:
+        with st.spinner(label):
             yield
-        finally:
-            st.status(f"{label} ✅", expanded=False).__exit__(None, None, None)
 
-# Optional: Prompt -> Image (if you added src/pipelines/txt2img.py)
+# --- Optional: Prompt -> Image helper (txt2img) ---
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
 except Exception:
     HAS_TXT2IMG = False
 
-APP_ROOT = Path(__file__).resolve().parent  # anchor outputs to repo root
+# --- Optional: AI Director (tiny local text model to draft scene prompts) ---
+try:
+    from transformers import pipeline
+    TRANSFORMERS_AVAILABLE = True
+except Exception:
+    TRANSFORMERS_AVAILABLE = False
+
+@st.cache_resource
+def get_director():
+    """
+    Returns a small text2text model (defaults to flan-t5-small).
+    Override via env: DIRECTOR_MODEL=google/flan-t5-base (or similar).
+    """
+    if not TRANSFORMERS_AVAILABLE:
+        raise RuntimeError("transformers not installed. pip install transformers sentencepiece")
+    model_id = os.environ.get("DIRECTOR_MODEL", "google/flan-t5-small")
+    # device_map="auto" will use GPU if available, otherwise CPU.
+    return pipeline("text2text-generation", model=model_id, device_map="auto")
+
+
+APP_ROOT = Path(__file__).resolve().parent  # anchor relative paths to repo root
 
 
 # ---------------------------- Helpers ----------------------------
 
 def autoplay_video(path: str, *, loop: bool = True, muted: bool = True,
                    controls: bool = True, width: str = "100%"):
-    """Embed an MP4 so it autoplays inline (base64 data URL)."""
+    """Embed an MP4 so it autoplays inline (base64 data URL). Best for short clips."""
     with open(path, "rb") as f:
         data = f.read()
     b64 = base64.b64encode(data).decode("utf-8")
@@ -93,7 +110,7 @@ def mb(n: int) -> str:
 
 st.set_page_config(page_title="Image → Video (🤗 Diffusers SVD)", page_icon="🎬", layout="wide")
 st.title("🎬 Image → Video with Stable Video Diffusion")
-st.caption("Generate short clips from images and assemble longer videos via looping & concatenation.")
+st.caption("Describe the video, draft scene prompts with AI, turn them into images, then animate each image with SVD.")
 
 with st.sidebar:
     st.header("Settings")
@@ -145,34 +162,74 @@ with col2:
         "each scene and concatenating the clips. Use multiple images for more variety."
     )
 
-# --------------------- Prompt → Image (optional) ---------------------
+# --------------------- AI Director + Prompt → Image ---------------------
 
-with st.expander("📝 Prompt → Images (optional)", expanded=False):
-    if not HAS_TXT2IMG:
-        st.warning("`src/pipelines/txt2img.py` not found. Create it to enable prompt-to-image.")
-    else:
-        st.write("Enter one prompt per line. Images are saved to `outputs/inputs/` for use as scenes.")
-        prompts_text = st.text_area(
-            "Prompts (one per line)",
-            value="",
-            height=120,
-            placeholder="A cinematic mountain sunrise\nA neon-lit cyberpunk alley\n...",
+with st.expander("🎬 AI Director — Prompt → Images", expanded=False):
+    st.write("Describe the video you want; the AI Director drafts short *scene prompts*. You can edit them before generating images.")
+
+    d_col1, d_col2 = st.columns([2, 1])
+    with d_col1:
+        director_brief = st.text_area(
+            "Director prompt",
+            value="A warm lifestyle reel about a photographer in a cozy studio, close-ups and soft bokeh.",
+            height=100,
+            placeholder="Describe the vibe, subject, setting…",
+            key="director_brief",
         )
-        neg = st.text_input("Negative prompt (optional)", value="")
-        p_steps = st.slider("Text→Image steps", 5, 50, 30, 1)
-        p_guidance = st.slider("Guidance scale", 1.0, 12.0, 7.5, 0.5)
-        p_seed = st.number_input("Seed (-1 for random)", value=42, step=1)
-        gen_img_btn = st.button("Generate still images from prompts")
+    with d_col2:
+        num_scenes = st.slider("Scenes", 2, 10, 4)
+        style = st.selectbox("Style", ["cinematic", "documentary", "dreamy", "cyberpunk", "vintage", "natural"], index=0)
 
-        if gen_img_btn:
+    draft_btn = st.button("✨ Draft storyboard with AI")
+
+    if "prompts_text" not in st.session_state:
+        st.session_state["prompts_text"] = ""
+
+    if draft_btn:
+        if not director_brief.strip():
+            st.warning("Please write a brief for the director first.")
+        else:
+            if not TRANSFORMERS_AVAILABLE:
+                st.error("`transformers` not installed. Run:  pip install transformers sentencepiece")
+            else:
+                with step("Drafting storyboard…"):
+                    director = get_director()
+                    directive = (
+                        f"Write {num_scenes} short, vivid image prompts (<= 12 words each) "
+                        f"in a {style} style to visualize a video about: {director_brief}.\n"
+                        "Return ONLY the prompts, one per line. No numbering or extra text."
+                    )
+                    out = director(directive, max_new_tokens=160)[0]["generated_text"]
+                    lines = [ln.strip(" -•\t").strip() for ln in out.splitlines() if ln.strip()]
+                    st.session_state["prompts_text"] = "\n".join(lines[:num_scenes])
+                st.success("Storyboard drafted. You can edit it below.")
+
+    prompts_text = st.text_area(
+        "Scene prompts (one per line)",
+        value=st.session_state.get("prompts_text", ""),
+        height=160,
+        key="prompts_text_area",
+        help="Each line becomes a scene still that SVD animates.",
+    )
+
+    neg = st.text_input("Negative prompt (optional)", value="")
+    p_steps = st.slider("Text→Image steps", 5, 50, 30, 1)
+    p_guidance = st.slider("Guidance scale", 1.0, 12.0, 7.5, 0.5)
+    p_seed = st.number_input("Seed (-1 for random)", value=42, step=1)
+    gen_img_btn = st.button("🖼️ Generate still images from prompts")
+
+    if gen_img_btn:
+        if not HAS_TXT2IMG:
+            st.error("`src/pipelines/txt2img.py` not found. Create it to enable text→image generation.")
+        else:
             lines = [ln.strip() for ln in prompts_text.splitlines() if ln.strip()]
             if not lines:
-                st.warning("Please enter at least one prompt line.")
+                st.warning("Please enter at least one scene prompt line.")
             else:
                 inputs_dir = os.path.join(out_dir, "inputs")
                 os.makedirs(inputs_dir, exist_ok=True)
                 seed_val = None if p_seed == -1 else int(p_seed)
-                with step(f"Generating {len(lines)} prompt image(s)…"):
+                with step(f"Generating {len(lines)} image(s)…"):
                     imgs = txt2img_generate(
                         prompts=lines,
                         negative_prompt=neg,
@@ -267,7 +324,7 @@ if generate_btn:
         concat_videos(scene_paths, final_path)
 
     st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
-    # Autoplay final (for long videos, you can switch to st.video to avoid large HTML)
+    # Autoplay final (for long videos, consider st.video to avoid huge HTML)
     autoplay_video(final_path, loop=True, muted=True, controls=True)
     with open(final_path, "rb") as f:
         st.download_button("⬇️ Download Final MP4", f, file_name=os.path.basename(final_path),
@@ -337,4 +394,4 @@ with tab_player:
                                mime="video/mp4", key="player_dl")
         st.caption(f'Path: `{choice["path"]}`')
 
-st.caption("Built with 🤗 Diffusers Stable Video Diffusion. For longer, more varied results, use multiple images or prompt-generated scenes.")
+st.caption("Built with 🤗 Diffusers Stable Video Diffusion + a tiny AI Director for storyboarding.")
