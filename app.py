@@ -12,13 +12,13 @@ from typing import List
 import streamlit as st
 from PIL import Image
 
-# --- Repo pipelines ---
+# Pipelines from this repo
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# --- Dual progress (UI + terminal). If helper missing, fall back to spinner. ---
+# Dual progress (UI + terminal). If helper missing, fall back to a simple spinner.
 try:
-    from src.utils.progress import step  # uses rich + st.status
+    from src.utils.progress import step  # rich + st.status under the hood
 except Exception:
     from contextlib import contextmanager
     @contextmanager
@@ -26,34 +26,29 @@ except Exception:
         with st.spinner(label):
             yield
 
-# --- Optional: Prompt -> Image helper (txt2img) ---
+# Optional: Prompt -> Image helper (txt2img)
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
 except Exception:
     HAS_TXT2IMG = False
 
-# --- Optional: AI Director (tiny local text model to draft scene prompts) ---
+# Unmoderated AI Director (any HF model)
 try:
-    from transformers import pipeline
-    TRANSFORMERS_AVAILABLE = True
+    from src.director.model import build_director, draft_storyboard
+    HAS_DIRECTOR = True
 except Exception:
-    TRANSFORMERS_AVAILABLE = False
+    HAS_DIRECTOR = False
 
 @st.cache_resource
-def get_director():
-    """
-    Returns a small text2text model (defaults to flan-t5-small).
-    Override via env: DIRECTOR_MODEL=google/flan-t5-base (or similar).
-    """
-    if not TRANSFORMERS_AVAILABLE:
-        raise RuntimeError("transformers not installed. pip install transformers sentencepiece")
-    model_id = os.environ.get("DIRECTOR_MODEL", "google/flan-t5-small")
-    # device_map="auto" will use GPU if available, otherwise CPU.
-    return pipeline("text2text-generation", model=model_id, device_map="auto")
+def get_director(model_id: str, cache_dir: str | None):
+    """Cache the loaded director pipeline per (model_id, cache_dir)."""
+    if not HAS_DIRECTOR:
+        raise RuntimeError("src/director/model.py not found. Please add it.")
+    return build_director(model_id, cache_dir=cache_dir, device_map="auto")
 
 
-APP_ROOT = Path(__file__).resolve().parent  # anchor relative paths to repo root
+APP_ROOT = Path(__file__).resolve().parent  # anchor outputs to repo root
 
 
 # ---------------------------- Helpers ----------------------------
@@ -110,7 +105,7 @@ def mb(n: int) -> str:
 
 st.set_page_config(page_title="Image → Video (🤗 Diffusers SVD)", page_icon="🎬", layout="wide")
 st.title("🎬 Image → Video with Stable Video Diffusion")
-st.caption("Describe the video, draft scene prompts with AI, turn them into images, then animate each image with SVD.")
+st.caption("Describe the video → AI Director drafts scene prompts → generate stills → animate each with SVD.")
 
 with st.sidebar:
     st.header("Settings")
@@ -162,54 +157,66 @@ with col2:
         "each scene and concatenating the clips. Use multiple images for more variety."
     )
 
-# --------------------- AI Director + Prompt → Image ---------------------
+# --------------------- AI Director (unmoderated) + Prompt → Image ---------------------
 
-with st.expander("🎬 AI Director — Prompt → Images", expanded=False):
-    st.write("Describe the video you want; the AI Director drafts short *scene prompts*. You can edit them before generating images.")
+with st.expander("🎬 AI Director — Prompt → Images (unmoderated)", expanded=False):
+    st.write("Use any Hugging Face text model (no moderation) to draft *scene prompts*. Edit them, generate images, then animate.")
 
     d_col1, d_col2 = st.columns([2, 1])
     with d_col1:
         director_brief = st.text_area(
             "Director prompt",
-            value="A warm lifestyle reel about a photographer in a cozy studio, close-ups and soft bokeh.",
+            value="A warm lifestyle reel about a photographer in a cozy studio, soft bokeh and natural light.",
             height=100,
             placeholder="Describe the vibe, subject, setting…",
-            key="director_brief",
         )
     with d_col2:
         num_scenes = st.slider("Scenes", 2, 10, 4)
-        style = st.selectbox("Style", ["cinematic", "documentary", "dreamy", "cyberpunk", "vintage", "natural"], index=0)
+        style = st.selectbox("Style", ["cinematic", "documentary", "dreamy", "cyberpunk", "vintage", "natural"], 0)
 
-    draft_btn = st.button("✨ Draft storyboard with AI")
+    model_id = st.text_input(
+        "Director model (HF id or path)",
+        value=os.environ.get("DIRECTOR_MODEL", "google/flan-t5-small"),
+        help="Examples: mistralai/Mistral-7B-Instruct-v0.3, meta-llama/Llama-3.1-8B-Instruct, Qwen/Qwen2.5-7B-Instruct",
+    )
+    d_col3, d_col4, d_col5 = st.columns(3)
+    with d_col3:
+        temperature = st.slider("Temperature", 0.0, 1.5, 0.9, 0.05)
+    with d_col4:
+        top_p = st.slider("Top-p", 0.1, 1.0, 0.9, 0.05)
+    with d_col5:
+        max_new = st.slider("Max new tokens", 32, 512, 160, 16)
+
+    draft_btn = st.button("✨ Draft storyboard with AI", use_container_width=True)
 
     if "prompts_text" not in st.session_state:
         st.session_state["prompts_text"] = ""
 
     if draft_btn:
         if not director_brief.strip():
-            st.warning("Please write a brief for the director first.")
+            st.warning("Please enter a director prompt.")
+        elif not HAS_DIRECTOR:
+            st.error("Director module not found. Add src/director/model.py and install transformers/accelerate.")
         else:
-            if not TRANSFORMERS_AVAILABLE:
-                st.error("`transformers` not installed. Run:  pip install transformers sentencepiece")
-            else:
-                with step("Drafting storyboard…"):
-                    director = get_director()
-                    directive = (
-                        f"Write {num_scenes} short, vivid image prompts (<= 12 words each) "
-                        f"in a {style} style to visualize a video about: {director_brief}.\n"
-                        "Return ONLY the prompts, one per line. No numbering or extra text."
-                    )
-                    out = director(directive, max_new_tokens=160)[0]["generated_text"]
-                    lines = [ln.strip(" -•\t").strip() for ln in out.splitlines() if ln.strip()]
-                    st.session_state["prompts_text"] = "\n".join(lines[:num_scenes])
-                st.success("Storyboard drafted. You can edit it below.")
+            with step("Loading model & drafting…"):
+                director = get_director(model_id, cache_dir=cache_dir or None)
+                lines = draft_storyboard(
+                    director,
+                    brief=director_brief,
+                    num_scenes=num_scenes,
+                    style=style,
+                    max_new_tokens=max_new,
+                    temperature=temperature,
+                    top_p=top_p,
+                )
+            st.session_state["prompts_text"] = "\n".join(lines)
+            st.success("Storyboard drafted. You can edit it before generating images.")
 
     prompts_text = st.text_area(
         "Scene prompts (one per line)",
         value=st.session_state.get("prompts_text", ""),
         height=160,
-        key="prompts_text_area",
-        help="Each line becomes a scene still that SVD animates.",
+        help="Each line becomes a still that SVD animates.",
     )
 
     neg = st.text_input("Negative prompt (optional)", value="")
@@ -299,7 +306,7 @@ if generate_btn:
         with step(f"Extending Scene {idx} to ~{per_scene_seconds:.1f}s (ping-pong ×{loops})"):
             long_frames = pingpong_frames(frames, loops=loops)
 
-        # Encode MP4
+        # Encode MP4 (high quality settings are in assembly.py)
         scene_mp4 = os.path.join(out_dir, f"{out_basename}_scene{idx:02d}.mp4")
         with step(f"Encoding Scene {idx} to MP4 …"):
             frames_to_mp4(long_frames, scene_mp4, fps=fps)
@@ -318,7 +325,7 @@ if generate_btn:
         scene_paths.append(scene_mp4)
         st.divider()
 
-    # Concatenate scenes and show final
+    # Concatenate scenes and show final (concat quality set in assembly.py)
     final_path = os.path.join(out_dir, f"{out_basename}_final.mp4")
     with step("Concatenating scenes into final video …"):
         concat_videos(scene_paths, final_path)
@@ -394,4 +401,4 @@ with tab_player:
                                mime="video/mp4", key="player_dl")
         st.caption(f'Path: `{choice["path"]}`')
 
-st.caption("Built with 🤗 Diffusers Stable Video Diffusion + a tiny AI Director for storyboarding.")
+st.caption("Built with 🤗 Diffusers Stable Video Diffusion + an unmoderated AI Director for storyboarding.")
