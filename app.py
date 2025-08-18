@@ -1,5 +1,4 @@
 # app.py
-#random comment
 from __future__ import annotations
 
 import base64
@@ -13,11 +12,24 @@ from typing import List
 import streamlit as st
 from PIL import Image
 
-# Pipelines (your repo modules)
+# Pipelines from this repo
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
-# Optional: Prompt -> Image helper (if file exists)
+# Dual progress (UI + terminal). If missing, fall back to a no-op context.
+try:
+    from src.utils.progress import step  # uses rich + st.status under the hood
+except Exception:
+    from contextlib import contextmanager
+    @contextmanager
+    def step(label: str, ui: bool = True, terminal: bool = True, expanded: bool = True):
+        st.status(label, expanded=expanded).__enter__()
+        try:
+            yield
+        finally:
+            st.status(f"{label} ✅", expanded=False).__exit__(None, None, None)
+
+# Optional: Prompt -> Image (if you added src/pipelines/txt2img.py)
 try:
     from src.pipelines.txt2img import generate_images as txt2img_generate
     HAS_TXT2IMG = True
@@ -29,8 +41,9 @@ APP_ROOT = Path(__file__).resolve().parent  # anchor outputs to repo root
 
 # ---------------------------- Helpers ----------------------------
 
-def autoplay_video(path: str, *, loop: bool = True, muted: bool = True, controls: bool = True, width: str = "100%"):
-    """Embed an MP4 so it autoplays inline (base64 data URL). Best for short scene clips."""
+def autoplay_video(path: str, *, loop: bool = True, muted: bool = True,
+                   controls: bool = True, width: str = "100%"):
+    """Embed an MP4 so it autoplays inline (base64 data URL)."""
     with open(path, "rb") as f:
         data = f.read()
     b64 = base64.b64encode(data).decode("utf-8")
@@ -39,13 +52,14 @@ def autoplay_video(path: str, *, loop: bool = True, muted: bool = True, controls
     if muted: attrs.append("muted")
     if controls: attrs.append("controls")
     attrs += ["autoplay", "playsinline"]
-    html = f"""
-    <video {' '.join(attrs)} style="width:{width};border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.08);">
-      <source src="data:video/mp4;base64,{b64}" type="video/mp4" />
-      Your browser does not support the video tag.
-    </video>
-    """
-    st.markdown(html, unsafe_allow_html=True)
+    st.markdown(
+        f"""
+        <video {' '.join(attrs)} style="width:{width};border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.08);">
+          <source src="data:video/mp4;base64,{b64}" type="video/mp4" />
+        </video>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def save_upload_to_disk(upload, folder: str) -> str:
@@ -105,7 +119,7 @@ with st.sidebar:
     out_basename = st.text_input("Output base filename", value="image2video")
     out_dir_in = st.text_input("Output directory (relative to repo)", value="outputs")
 
-    # anchor output dir to repo root even if Streamlit is launched elsewhere
+    # Anchor output dir to repo root even if Streamlit is launched elsewhere
     out_dir = (
         str((APP_ROOT / (out_dir_in.strip() or "outputs")).resolve())
         if not os.path.isabs(out_dir_in)
@@ -137,7 +151,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
     if not HAS_TXT2IMG:
         st.warning("`src/pipelines/txt2img.py` not found. Create it to enable prompt-to-image.")
     else:
-        st.write("Enter one prompt per line. Generated images are saved to `outputs/inputs/` and can be used as scenes.")
+        st.write("Enter one prompt per line. Images are saved to `outputs/inputs/` for use as scenes.")
         prompts_text = st.text_area(
             "Prompts (one per line)",
             value="",
@@ -158,7 +172,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
                 inputs_dir = os.path.join(out_dir, "inputs")
                 os.makedirs(inputs_dir, exist_ok=True)
                 seed_val = None if p_seed == -1 else int(p_seed)
-                with st.spinner(f"Generating {len(lines)} image(s) from prompts…"):
+                with step(f"Generating {len(lines)} prompt image(s)…"):
                     imgs = txt2img_generate(
                         prompts=lines,
                         negative_prompt=neg,
@@ -173,7 +187,7 @@ with st.expander("📝 Prompt → Images (optional)", expanded=False):
                     safe = pmt[:60].replace("/", "_").replace("\\", "_").replace(" ", "_")
                     out_path = os.path.join(inputs_dir, f"prompt_{i:02d}_{safe}.png")
                     im.save(out_path)
-                    st.image(out_path, caption=f"Saved: {os.path.basename(out_path)}", use_column_width=True)
+                    st.image(out_path, caption=f"Saved: {os.path.basename(out_path)}", use_container_width=True)
                 st.success(f"Saved {len(imgs)} image(s) to {inputs_dir}")
 
 # ----------------------------- Run ----------------------------------
@@ -206,41 +220,35 @@ if generate_btn:
 
         # Save & show source image
         img_path = save_upload_to_disk(upload, folder=os.path.join(out_dir, "inputs"))
-        st.image(img_path, caption=f"Source image — Scene {idx}", use_column_width=True)
+        st.image(img_path, caption=f"Source image — Scene {idx}", use_container_width=True)
 
-        # Generate clip
-        try:
-            with st.spinner(f"Generating clip for Scene {idx} …"):
-                frames = generate_frames(
-                    image=Image.open(img_path),
-                    num_frames=int(num_frames),
-                    fps=int(fps),
-                    motion_bucket_id=int(motion_bucket_id),
-                    noise_aug_strength=float(noise_aug_strength),
-                    seed=None if seed == -1 else int(seed),
-                    decode_chunk_size=int(decode_chunk_size),
-                    target_size=(int(target_w), int(target_h)),
-                    cache_dir=cache_dir or None,
-                    compile_unet=bool(compile_unet),
-                )
-        except RuntimeError as e:
-            st.error(f"Generation failed: {e}")
-            st.info("Try: lower width/height, set decode_chunk_size=1, turn OFF torch.compile, or enable CPU offload.")
-            st.stop()
+        # Generate clip frames
+        with step(f"Generating frames for Scene {idx} …"):
+            frames = generate_frames(
+                image=Image.open(img_path),
+                num_frames=int(num_frames),
+                fps=int(fps),
+                motion_bucket_id=int(motion_bucket_id),
+                noise_aug_strength=float(noise_aug_strength),
+                seed=None if seed == -1 else int(seed),
+                decode_chunk_size=int(decode_chunk_size),
+                target_size=(int(target_w), int(target_h)),
+                cache_dir=cache_dir or None,
+                compile_unet=bool(compile_unet),
+            )
 
-        st.success(f"Generated {len(frames)} frames")
-
-        # Extend clip via ping-pong to reach per-scene duration
+        # Extend via ping-pong to reach duration
         loops = estimate_loops(per_scene_seconds, len(frames), fps)
-        long_frames = pingpong_frames(frames, loops=loops)
+        with step(f"Extending Scene {idx} to ~{per_scene_seconds:.1f}s (ping-pong ×{loops})"):
+            long_frames = pingpong_frames(frames, loops=loops)
 
+        # Encode MP4
         scene_mp4 = os.path.join(out_dir, f"{out_basename}_scene{idx:02d}.mp4")
-        frames_to_mp4(long_frames, scene_mp4, fps=fps)
+        with step(f"Encoding Scene {idx} to MP4 …"):
+            frames_to_mp4(long_frames, scene_mp4, fps=fps)
 
-        # Autoplay the rendered clip directly under its source image
+        # Autoplay the rendered clip right under the source image
         autoplay_video(scene_mp4, loop=True, muted=True, controls=True)
-
-        # Download button
         with open(scene_mp4, "rb") as f:
             st.download_button(
                 f"⬇️ Download Scene {idx} MP4",
@@ -253,21 +261,17 @@ if generate_btn:
         scene_paths.append(scene_mp4)
         st.divider()
 
-    # Concatenate scenes and show the final
+    # Concatenate scenes and show final
     final_path = os.path.join(out_dir, f"{out_basename}_final.mp4")
-    concat_videos(scene_paths, final_path)
-    st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
+    with step("Concatenating scenes into final video …"):
+        concat_videos(scene_paths, final_path)
 
-    # Autoplay final (fine for short videos; if huge, swap to st.video)
+    st.success(f"✅ Done in {time.time()-t0:.1f}s — saved to {final_path}")
+    # Autoplay final (for long videos, you can switch to st.video to avoid large HTML)
     autoplay_video(final_path, loop=True, muted=True, controls=True)
     with open(final_path, "rb") as f:
-        st.download_button(
-            "⬇️ Download Final MP4",
-            f,
-            file_name=os.path.basename(final_path),
-            mime="video/mp4",
-            key="dl_final",
-        )
+        st.download_button("⬇️ Download Final MP4", f, file_name=os.path.basename(final_path),
+                           mime="video/mp4", key="dl_final")
 
 # ----------------------- Library / Player Tabs -----------------------
 
@@ -293,7 +297,7 @@ with tab_lib:
             size = mb(os.path.getsize(p))
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(p)))
             st.write(f"**{name}** · {size} · {when}")
-            st.video(p)  # regular player (avoids huge base64 blocks for many files)
+            st.video(p)  # regular player to avoid huge base64 for many items
             with open(p, "rb") as f:
                 st.download_button("⬇️ Download", f, file_name=name, mime="video/mp4", key=f"lib_{name}")
             st.divider()
@@ -324,13 +328,13 @@ with tab_player:
             index=0,
             key="player_select",
         )
-        # Autoplay selected video; fall back to st.video if anything odd
         try:
             autoplay_video(choice["path"], loop=True, muted=True, controls=True)
         except Exception:
             st.video(choice["path"])
         with open(choice["path"], "rb") as f:
-            st.download_button("⬇️ Download", f, file_name=choice["name"], mime="video/mp4", key="player_dl")
+            st.download_button("⬇️ Download", f, file_name=choice["name"],
+                               mime="video/mp4", key="player_dl")
         st.caption(f'Path: `{choice["path"]}`')
 
 st.caption("Built with 🤗 Diffusers Stable Video Diffusion. For longer, more varied results, use multiple images or prompt-generated scenes.")
