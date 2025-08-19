@@ -16,6 +16,22 @@ from PIL import Image
 from src.pipelines.svd_i2v import generate_frames
 from src.video.assembly import pingpong_frames, frames_to_mp4, concat_videos
 
+
+# Presets for quick switching
+IMG_PRESETS = {
+    "SD 1.5 (vanilla)": "runwayml/stable-diffusion-v1-5",
+    "DreamShaper 8 (SD1.5)": "Lykon/dreamshaper-8",
+    "SDXL Base 1.0": "stabilityai/stable-diffusion-xl-base-1.0",
+    "SDXL Turbo": "stabilityai/sdxl-turbo",
+    "Custom…": None,
+}
+
+VIDEO_PRESETS = {
+    "SVD-XT 1.1 (25 frames)": "stabilityai/stable-video-diffusion-img2vid-xt-1-1",
+    "SVD 1.1 (14 frames)": "stabilityai/stable-video-diffusion-img2vid-1-1",
+    "Custom…": None,
+}
+
 # --- Dual progress (UI + terminal). If helper missing, fall back to a spinner. ---
 try:
     from src.utils.progress import step  # uses rich + st.status under the hood
